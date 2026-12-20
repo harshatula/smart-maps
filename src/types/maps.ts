@@ -87,17 +87,29 @@ export interface RouteCheckpointInput {
   polylineIndex: number;
   distanceKm: number;
   etaOffsetMinutes: number;
+  roadHint?: string;
 }
 
 export interface RouteCheckpointWeather extends RouteCheckpointInput {
-  arrivalTimeIso: string; // UTC ISO string corresponding to departure + etaOffsetMinutes
+  arrivalTimeIso: string;
   temperatureC: number;
   feelsLikeC: number;
   windSpeedKmh: number;
+  windGustsKmh: number;
+  uvIndex: number;
   precipitationMm: number;
   precipitationProbability: number;
   weatherCode: number;
   severity: WeatherSeverity;
+}
+
+export interface DepartureWindowSummary {
+  offsetHours: number;
+  worstSeverity: WeatherSeverity;
+  maxRainProb: number;
+  maxGustKmh: number;
+  avgTempC: number;
+  score: number; // lower = better travel weather
 }
 
 export interface RouteWeatherSegment {
@@ -106,17 +118,21 @@ export interface RouteWeatherSegment {
   toIndex: number;
   startKm: number;
   endKm: number;
-  positions: [number, number][]; // Exact slice of the road polyline
+  positions: [number, number][];
   severity: WeatherSeverity;
   temperatureC: number;
   weatherCode: number;
   precipitationProbability: number;
   windSpeedKmh: number;
+  windGustsKmh: number;
   arrivalTimeIso: string;
+  roadHint?: string;
 }
 
 export interface RouteWeatherResponse {
   checkpoints: RouteCheckpointWeather[];
+  departureWindows: DepartureWindowSummary[];
+  bestWindowOffsetHours: number;
   fetchedAt: string;
 }
 

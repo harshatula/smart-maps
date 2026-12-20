@@ -8,7 +8,7 @@ import { DirectionsPanel } from '@/components/DirectionsPanel';
 import { SearchBar } from '@/components/SearchBar';
 import { useToast } from '@/components/ToastProvider';
 import { useDirections } from '@/hooks/useDirections';
-import { useCityWeather, useRouteWeatherAlongWay } from '@/hooks/useWeather';
+import { lookupCheckpointTown, useCityWeather, useRouteWeatherAlongWay } from '@/hooks/useWeather';
 import { parseSearchQuery, PRESET_ROUTES } from '@/lib/routes-presets';
 import type {
   GeocodeResult,
@@ -18,6 +18,8 @@ import type {
   RadarFrame,
   TravelProfile,
 } from '@/types/maps';
+
+const RECENT_STORAGE_KEY = 'smart_maps_recent_routes_v1';
 
 const SmartMap = dynamic(() => import('@/components/SmartMap'), {
   ssr: false,
@@ -44,11 +46,38 @@ async function geocodeFirst(query: string): Promise<PlaceEndpoint | null> {
   };
 }
 
+function encodeEndpoint(ep: PlaceEndpoint): string {
+  return `${ep.coordinates.lat.toFixed(4)},${ep.coordinates.lng.toFixed(4)},${ep.name}`;
+}
+
+function decodeEndpoint(raw: string | null): PlaceEndpoint | null {
+  if (!raw) return null;
+  const parts = raw.split(',');
+  if (parts.length < 3) return null;
+  const lat = Number.parseFloat(parts[0]);
+  const lng = Number.parseFloat(parts[1]);
+  const name = parts.slice(2).join(',').trim();
+  if (!Number.isFinite(lat) || !Number.isFinite(lng) || !name) return null;
+  return { name, coordinates: { lat, lng } };
+}
+
+function loadRecentRoutes(): PresetRoute[] {
+  if (typeof window === 'undefined') return [];
+  try {
+    const raw = window.localStorage.getItem(RECENT_STORAGE_KEY);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw);
+    return Array.isArray(parsed) ? parsed.slice(0, 3) : [];
+  } catch {
+    return [];
+  }
+}
+
 export function SmartMapsApp() {
   const { notify } = useToast();
   const searchInputRef = useRef<HTMLInputElement | null>(null);
+  const hydratedRef = useRef(false);
 
-  // Satellite + labels default
   const [mapStyle, setMapStyle] = useState<MapStyle>('satellite');
   const [showLabels, setShowLabels] = useState(true);
   const [showRadar, setShowRadar] = useState(false);
@@ -59,7 +88,6 @@ export function SmartMapsApp() {
   const [hasPanelOpen, setHasPanelOpen] = useState(false);
   const [mobileSheetExpanded, setMobileSheetExpanded] = useState(false);
 
-  // Directions & weather-along-the-route state
   const [focusPlace, setFocusPlace] = useState<PlaceEndpoint | null>(null);
   const [origin, setOrigin] = useState<PlaceEndpoint | null>(null);
   const [destination, setDestination] = useState<PlaceEndpoint | null>(null);
@@ -67,20 +95,105 @@ export function SmartMapsApp() {
   const [departOffsetHours, setDepartOffsetHours] = useState(0);
   const [isLocating, setIsLocating] = useState(false);
   const [selectedCheckpointIdx, setSelectedCheckpointIdx] = useState<number | null>(null);
+  const [hoveredSegmentIdx, setHoveredSegmentIdx] = useState<number | null>(null);
   const [focusToken, setFocusToken] = useState(0);
+  const [townNames, setTownNames] = useState<Record<number, string>>({});
+  const [recentRoutes, setRecentRoutes] = useState<PresetRoute[]>([]);
 
   const { route, isLoading: isLoadingRoute } = useDirections(origin, destination, profile);
   const {
     checkpoints,
     segments,
+    departureWindows,
+    bestWindowOffsetHours,
     isLoading: isLoadingRouteWeather,
+    error: routeWeatherError,
   } = useRouteWeatherAlongWay(route, departOffsetHours);
 
-  const { weather: cityWeather, isLoading: isLoadingCityWeather } = useCityWeather(
+  const {
+    weather: cityWeather,
+    isLoading: isLoadingCityWeather,
+    error: cityWeatherError,
+  } = useCityWeather(
     hasPanelOpen && focusPlace && !(origin && destination) ? focusPlace.coordinates : null
   );
 
-  // Keyboard shortcut `/` focuses search
+  // Hydrate recent routes & shareable URL params once on client mount
+  useEffect(() => {
+    setRecentRoutes(loadRecentRoutes());
+    if (hydratedRef.current || typeof window === 'undefined') return;
+    hydratedRef.current = true;
+
+    const params = new URLSearchParams(window.location.search);
+    const parsedFrom = decodeEndpoint(params.get('from'));
+    const parsedTo = decodeEndpoint(params.get('to'));
+    const mode = params.get('mode');
+    const depart = Number.parseInt(params.get('depart') ?? '0', 10);
+
+    if (mode === 'driving' || mode === 'bike' || mode === 'foot') setProfile(mode);
+    if ([0, 1, 3, 6, 12, 24].includes(depart)) setDepartOffsetHours(depart);
+
+    if (parsedFrom && parsedTo) {
+      setOrigin(parsedFrom);
+      setDestination(parsedTo);
+      setFocusPlace(parsedTo);
+      setSearchQuery(`${parsedFrom.name} → ${parsedTo.name}`);
+      setHasPanelOpen(true);
+    } else if (parsedTo) {
+      setDestination(parsedTo);
+      setFocusPlace(parsedTo);
+      setSearchQuery(parsedTo.name);
+      setHasPanelOpen(true);
+    }
+  }, []);
+
+  // Keep URL cleanly in sync so every route is reload-safe & shareable
+  useEffect(() => {
+    if (!hydratedRef.current || typeof window === 'undefined') return;
+    const params = new URLSearchParams();
+    if (hasPanelOpen && origin && destination) {
+      params.set('from', encodeEndpoint(origin));
+      params.set('to', encodeEndpoint(destination));
+      if (profile !== 'driving') params.set('mode', profile);
+      if (departOffsetHours > 0) params.set('depart', String(departOffsetHours));
+    } else if (hasPanelOpen && destination) {
+      params.set('to', encodeEndpoint(destination));
+    }
+    const qs = params.toString();
+    const nextUrl = qs ? `${window.location.pathname}?${qs}` : window.location.pathname;
+    window.history.replaceState(null, '', nextUrl);
+  }, [hasPanelOpen, origin, destination, profile, departOffsetHours]);
+
+  // Clear cached town labels when route endpoints change
+  useEffect(() => {
+    setTownNames({});
+    setHoveredSegmentIdx(null);
+  }, [origin, destination, profile]);
+
+  // Save completed routes quietly into recent list (max 3, excludes presets)
+  const recordRecentRoute = useCallback((orig: PlaceEndpoint, dest: PlaceEndpoint) => {
+    if (orig.isUserLocation) return;
+    const id = `${orig.name.toLowerCase()}->${dest.name.toLowerCase()}`;
+    if (PRESET_ROUTES.some((p) => p.origin.name === orig.name && p.destination.name === dest.name)) {
+      return;
+    }
+    const item: PresetRoute = {
+      id,
+      label: `${orig.name} → ${dest.name}`,
+      origin: orig,
+      destination: dest,
+    };
+    setRecentRoutes((prev) => {
+      const next = [item, ...prev.filter((r) => r.id !== id)].slice(0, 3);
+      try {
+        window.localStorage.setItem(RECENT_STORAGE_KEY, JSON.stringify(next));
+      } catch {
+        // Ignore storage errors
+      }
+      return next;
+    });
+  }, []);
+
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       if (
@@ -151,6 +264,7 @@ export function SmartMapsApp() {
           setSelectedCheckpointIdx(null);
           setHasPanelOpen(true);
           setMobileSheetExpanded(false);
+          recordRecentRoute(origRes, destRes);
         } catch {
           notify('Location search unavailable right now.', 'warning');
         } finally {
@@ -179,7 +293,7 @@ export function SmartMapsApp() {
         setIsSearching(false);
       }
     },
-    [notify]
+    [notify, recordRecentRoute]
   );
 
   const handlePickPlace = useCallback((place: GeocodeResult) => {
@@ -241,13 +355,36 @@ export function SmartMapsApp() {
     setMobileSheetExpanded(false);
   }, []);
 
-  const handleSelectCheckpoint = useCallback((idx: number) => {
-    setSelectedCheckpointIdx(idx);
-    setFocusToken((n) => n + 1);
-    if (typeof window !== 'undefined' && window.innerWidth < 768) {
-      setMobileSheetExpanded(false);
+  const handleSelectCheckpoint = useCallback(
+    (idx: number) => {
+      setSelectedCheckpointIdx(idx);
+      setFocusToken((n) => n + 1);
+      if (typeof window !== 'undefined' && window.innerWidth < 768) {
+        setMobileSheetExpanded(false);
+      }
+      // Lazily resolve town name for intermediate checkpoints only on click
+      const cp = checkpoints.find((c) => c.index === idx);
+      if (cp && idx > 0 && idx < checkpoints.length - 1 && !townNames[idx]) {
+        lookupCheckpointTown(cp.coordinates).then((name) => {
+          if (name) {
+            setTownNames((prev) => ({ ...prev, [idx]: name }));
+          }
+        });
+      }
+    },
+    [checkpoints, townNames]
+  );
+
+  const handleShareRoute = useCallback(async () => {
+    if (typeof window === 'undefined') return;
+    const url = window.location.href;
+    try {
+      await navigator.clipboard.writeText(url);
+      notify('Route link copied to clipboard', 'success');
+    } catch {
+      notify('Copy the URL from the address bar to share.', 'info');
     }
-  }, []);
+  }, [notify]);
 
   const panelProps = useMemo(
     () => ({
@@ -260,25 +397,34 @@ export function SmartMapsApp() {
       isLoadingRoute,
       checkpoints,
       segments,
+      departureWindows,
+      bestWindowOffsetHours,
       isLoadingRouteWeather,
+      routeWeatherError,
+      townNames,
       selectedCheckpointIdx,
       cityWeather,
       isLoadingCityWeather,
+      cityWeatherError,
       isLocating,
       onProfileChange: setProfile,
       onDepartOffsetChange: setDepartOffsetHours,
       onSetOrigin: (place: PlaceEndpoint) => {
         setOrigin(place);
         setSelectedCheckpointIdx(null);
+        if (destination) recordRecentRoute(place, destination);
       },
       onSetDestination: (place: PlaceEndpoint) => {
         setDestination(place);
         setFocusPlace(place);
         setSelectedCheckpointIdx(null);
+        if (origin) recordRecentRoute(origin, place);
       },
       onSwapEndpoints: handleSwapEndpoints,
       onUseMyLocation: handleUseMyLocation,
       onSelectCheckpoint: handleSelectCheckpoint,
+      onHoverSegment: setHoveredSegmentIdx,
+      onShareRoute: handleShareRoute,
       onClose: handleClear,
     }),
     [
@@ -291,21 +437,27 @@ export function SmartMapsApp() {
       isLoadingRoute,
       checkpoints,
       segments,
+      departureWindows,
+      bestWindowOffsetHours,
       isLoadingRouteWeather,
+      routeWeatherError,
+      townNames,
       selectedCheckpointIdx,
       cityWeather,
       isLoadingCityWeather,
+      cityWeatherError,
       isLocating,
       handleSwapEndpoints,
       handleUseMyLocation,
       handleSelectCheckpoint,
+      handleShareRoute,
       handleClear,
+      recordRecentRoute,
     ]
   );
 
   return (
     <main className="relative h-[100dvh] w-screen overflow-hidden bg-canvas">
-      {/* Full-bleed Satellite Map */}
       <div className="absolute inset-0 z-0">
         <SmartMap
           hasPanelOpen={hasPanelOpen}
@@ -319,6 +471,8 @@ export function SmartMapsApp() {
           route={route}
           checkpoints={checkpoints}
           segments={segments}
+          townNames={townNames}
+          hoveredSegmentIdx={hoveredSegmentIdx}
           selectedCheckpointIdx={selectedCheckpointIdx}
           focusToken={focusToken}
           onSelectCheckpoint={handleSelectCheckpoint}
@@ -328,7 +482,6 @@ export function SmartMapsApp() {
         />
       </div>
 
-      {/* Minimal Search Bar + 3 One-Click Route Chips on Launch */}
       <div className="pointer-events-none absolute inset-x-3 top-3 z-[1050] flex flex-col gap-2.5 md:inset-x-auto md:left-4 md:top-4 md:flex-row md:items-center">
         <div className="pointer-events-auto w-full md:w-[388px]">
           <SearchBar
@@ -336,6 +489,7 @@ export function SmartMapsApp() {
             onQueryChange={setSearchQuery}
             isBusy={isSearching}
             hasPanelOpen={hasPanelOpen}
+            recentRoutes={recentRoutes}
             onSubmitQuery={handleSearchSubmit}
             onPickPlace={handlePickPlace}
             onPickPreset={openPreset}
@@ -360,7 +514,6 @@ export function SmartMapsApp() {
         )}
       </div>
 
-      {/* Desktop Directions & Route Weather Panel */}
       <AnimatePresence>
         {hasPanelOpen && (
           <motion.aside
@@ -377,7 +530,6 @@ export function SmartMapsApp() {
         )}
       </AnimatePresence>
 
-      {/* Mobile GPU-Composited Bottom Sheet */}
       <AnimatePresence>
         {hasPanelOpen && (
           <motion.div

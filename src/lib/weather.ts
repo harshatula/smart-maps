@@ -1,4 +1,8 @@
-import type { WeatherSeverity } from '@/types/maps';
+import type {
+  RouteCheckpointWeather,
+  TravelProfile,
+  WeatherSeverity,
+} from '@/types/maps';
 
 export type WeatherTone = 'clear' | 'cloudy' | 'rain' | 'storm' | 'snow' | 'fog';
 
@@ -8,31 +12,38 @@ export interface WeatherDescriptor {
   tone: WeatherTone;
 }
 
+export const SEVERITY_RANK: Record<WeatherSeverity, number> = {
+  clear: 0,
+  cloudy: 1,
+  rain: 2,
+  severe: 3,
+};
+
 export const SEVERITY_META: Record<
   WeatherSeverity,
   { label: string; color: string; bgSoft: string; text: string }
 > = {
   clear: {
     label: 'Clear',
-    color: '#34c759', // Traffic-green clear road
+    color: '#34c759',
     bgSoft: 'rgba(52, 199, 89, 0.14)',
     text: '#7ee797',
   },
   cloudy: {
     label: 'Cloudy',
-    color: '#4da6ff', // Mild sky blue
+    color: '#4da6ff',
     bgSoft: 'rgba(77, 166, 255, 0.15)',
     text: '#8cc5ff',
   },
   rain: {
     label: 'Rain',
-    color: '#f59e0b', // Caution amber
+    color: '#f59e0b',
     bgSoft: 'rgba(245, 158, 11, 0.15)',
     text: '#fcd074',
   },
   severe: {
     label: 'Severe',
-    color: '#ef4444', // Alert red (storm, fog, heavy rain, high wind)
+    color: '#ef4444',
     bgSoft: 'rgba(239, 68, 68, 0.16)',
     text: '#fca5a5',
   },
@@ -55,15 +66,12 @@ export function describeWeatherCode(code: number): WeatherDescriptor {
   return { label: 'Variable', shortLabel: 'Mixed', tone: 'cloudy' };
 }
 
-/**
- * Classifies road stretch conditions into the 4 Google-Maps-Traffic-style colors:
- * green (Clear) -> blue (Cloudy) -> amber (Rain) -> red (Severe: storm/heavy rain/fog/strong wind).
- */
 export function classifyRouteWeather(
   weatherCode: number,
   precipitationProb: number,
   precipitationMm: number,
-  windSpeedKmh: number
+  windSpeedKmh: number,
+  windGustsKmh = 0
 ): WeatherSeverity {
   if (
     weatherCode >= 95 ||
@@ -74,7 +82,8 @@ export function classifyRouteWeather(
     weatherCode === 45 ||
     weatherCode === 48 ||
     precipitationMm >= 4 ||
-    windSpeedKmh >= 42
+    windSpeedKmh >= 42 ||
+    windGustsKmh >= 60
   ) {
     return 'severe';
   }
@@ -84,7 +93,8 @@ export function classifyRouteWeather(
     (weatherCode >= 71 && weatherCode <= 86) ||
     precipitationMm >= 0.4 ||
     precipitationProb >= 45 ||
-    windSpeedKmh >= 30
+    windSpeedKmh >= 30 ||
+    windGustsKmh >= 45
   ) {
     return 'rain';
   }
@@ -94,6 +104,78 @@ export function classifyRouteWeather(
   }
 
   return 'clear';
+}
+
+/**
+ * Generates concise, profile-specific travel advisories strictly from real
+ * checkpoint readings (returns null when conditions are uneventful).
+ */
+export function getRouteAdvisory(
+  checkpoints: RouteCheckpointWeather[],
+  profile: TravelProfile
+): string | null {
+  if (checkpoints.length === 0) return null;
+
+  const isExposed = profile === 'bike' || profile === 'foot';
+  const stormPt = checkpoints.find((c) => c.weatherCode >= 95);
+  if (stormPt) {
+    return isExposed
+      ? `Thunderstorm risk near ${Math.round(stormPt.distanceKm)} km — consider delaying departure.`
+      : `Thunderstorm near ${Math.round(stormPt.distanceKm)} km — expect low visibility and heavy spray.`;
+  }
+
+  const fogPt = checkpoints.find((c) => c.weatherCode === 45 || c.weatherCode === 48);
+  if (fogPt) {
+    return `Fog reported near ${Math.round(fogPt.distanceKm)} km — slow down and use low beams.`;
+  }
+
+  const maxGustPt = checkpoints.reduce((best, c) =>
+    c.windGustsKmh > best.windGustsKmh ? c : best
+  );
+  if (isExposed && maxGustPt.windGustsKmh >= 35) {
+    return `Gusts up to ${maxGustPt.windGustsKmh} km/h near ${Math.round(maxGustPt.distanceKm)} km — watch crosswinds.`;
+  }
+
+  const rainPt = checkpoints.find(
+    (c) => c.severity === 'rain' || c.severity === 'severe' || c.precipitationProbability >= 45
+  );
+  if (rainPt) {
+    return isExposed
+      ? `Rain likely (${rainPt.precipitationProbability}%) near ${Math.round(rainPt.distanceKm)} km — carry rain gear.`
+      : `Wet roads likely (${rainPt.precipitationProbability}%) near ${Math.round(rainPt.distanceKm)} km.`;
+  }
+
+  const hottest = checkpoints.reduce((best, c) =>
+    c.temperatureC > best.temperatureC ? c : best
+  );
+  if (isExposed && (hottest.temperatureC >= 36 || hottest.uvIndex >= 8)) {
+    return hottest.temperatureC >= 36
+      ? `Peak heat ${hottest.temperatureC}°C along route — plan hydration breaks.`
+      : `High UV (${Math.round(hottest.uvIndex)}) along route — wear sun protection.`;
+  }
+
+  return null;
+}
+
+/**
+ * Estimates modest weather slowdown factor applied to total ETA when riding/driving
+ * through rain, fog, or severe storms.
+ */
+export function getWeatherDelayMinutes(
+  baseMinutes: number,
+  checkpoints: RouteCheckpointWeather[],
+  profile: TravelProfile
+): number {
+  if (checkpoints.length === 0 || baseMinutes <= 0) return 0;
+  const severeCount = checkpoints.filter((c) => c.severity === 'severe').length;
+  const rainCount = checkpoints.filter((c) => c.severity === 'rain').length;
+  const severeFrac = severeCount / checkpoints.length;
+  const rainFrac = rainCount / checkpoints.length;
+
+  const severeMult = profile === 'bike' ? 0.28 : profile === 'foot' ? 0.2 : 0.18;
+  const rainMult = profile === 'bike' ? 0.15 : profile === 'foot' ? 0.1 : 0.08;
+  const extra = Math.round(baseMinutes * (severeFrac * severeMult + rainFrac * rainMult));
+  return extra >= 2 ? extra : 0;
 }
 
 export function formatHourLabel(isoTime: string): string {

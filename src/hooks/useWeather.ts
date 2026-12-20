@@ -2,29 +2,25 @@
 
 import { useEffect, useMemo, useState } from 'react';
 import { sampleRouteCheckpoints } from '@/lib/geo';
+import { SEVERITY_RANK } from '@/lib/weather';
 import type {
   Coordinates,
+  DepartureWindowSummary,
   RoadRouteResponse,
   RouteCheckpointWeather,
   RouteWeatherResponse,
   RouteWeatherSegment,
   WeatherReport,
-  WeatherSeverity,
 } from '@/types/maps';
 
 const cityWeatherCache = new Map<string, { data: WeatherReport; expiresAt: number }>();
-const routeWeatherCache = new Map<string, { data: RouteCheckpointWeather[]; expiresAt: number }>();
-
-const SEVERITY_RANK: Record<WeatherSeverity, number> = {
-  clear: 0,
-  cloudy: 1,
-  rain: 2,
-  severe: 3,
-};
+const routeWeatherCache = new Map<string, { data: RouteWeatherResponse; expiresAt: number }>();
+const reverseCache = new Map<string, string | null>();
 
 export function useCityWeather(coords: Coordinates | null) {
   const [entry, setEntry] = useState<{ key: string; data: WeatherReport } | null>(null);
   const [isLoading, setIsLoading] = useState(false);
+  const [error, setError] = useState<string | null>(null);
 
   const key = coords ? `${coords.lat.toFixed(2)},${coords.lng.toFixed(2)}` : '';
 
@@ -32,6 +28,7 @@ export function useCityWeather(coords: Coordinates | null) {
     if (!coords || !key) {
       setEntry(null);
       setIsLoading(false);
+      setError(null);
       return;
     }
 
@@ -39,17 +36,22 @@ export function useCityWeather(coords: Coordinates | null) {
     if (cached && cached.expiresAt > Date.now()) {
       setEntry({ key, data: cached.data });
       setIsLoading(false);
+      setError(null);
       return;
     }
 
     const controller = new AbortController();
     setIsLoading(true);
+    setError(null);
 
     fetch(`/api/weather?lat=${coords.lat.toFixed(4)}&lng=${coords.lng.toFixed(4)}`, {
       signal: controller.signal,
     })
       .then(async (res) => {
-        if (!res.ok) return null;
+        if (!res.ok) {
+          setError('Live weather unavailable right now.');
+          return null;
+        }
         return (await res.json()) as WeatherReport;
       })
       .then((data) => {
@@ -57,7 +59,9 @@ export function useCityWeather(coords: Coordinates | null) {
         cityWeatherCache.set(key, { data, expiresAt: Date.now() + 10 * 60 * 1000 });
         setEntry({ key, data });
       })
-      .catch(() => {})
+      .catch(() => {
+        if (!controller.signal.aborted) setError('Could not reach weather service.');
+      })
       .finally(() => {
         if (!controller.signal.aborted) setIsLoading(false);
       });
@@ -66,14 +70,9 @@ export function useCityWeather(coords: Coordinates | null) {
   }, [key]); // eslint-disable-line react-hooks/exhaustive-deps
 
   const weather = entry && entry.key === key ? entry.data : null;
-  return { weather, isLoading };
+  return { weather, isLoading, error };
 }
 
-/**
- * Samples evenly spaced road points along the real OSRM polyline, fetches
- * arrival-hour Open-Meteo forecasts in ONE batch request, and slices the road
- * polyline into traffic-style weather-colored segments.
- */
 export function useRouteWeatherAlongWay(
   route: RoadRouteResponse | null,
   departOffsetHours: number
@@ -83,7 +82,8 @@ export function useRouteWeatherAlongWay(
     return sampleRouteCheckpoints(
       route.polyline,
       route.totalDistanceKm,
-      route.totalDurationMinutes
+      route.totalDurationMinutes,
+      route.steps
     );
   }, [route]);
 
@@ -94,13 +94,15 @@ export function useRouteWeatherAlongWay(
     return `${route.profile}:${departOffsetHours}:${first.lat.toFixed(3)},${first.lng.toFixed(3)}>${last.lat.toFixed(3)},${last.lng.toFixed(3)}:${sampled.length}`;
   }, [route, sampled, departOffsetHours]);
 
-  const [entry, setEntry] = useState<{ key: string; data: RouteCheckpointWeather[] } | null>(null);
+  const [entry, setEntry] = useState<{ key: string; data: RouteWeatherResponse } | null>(null);
   const [isLoading, setIsLoading] = useState(false);
+  const [error, setError] = useState<string | null>(null);
 
   useEffect(() => {
     if (!routeKey || sampled.length === 0) {
       setEntry(null);
       setIsLoading(false);
+      setError(null);
       return;
     }
 
@@ -108,32 +110,39 @@ export function useRouteWeatherAlongWay(
     if (cached && cached.expiresAt > Date.now()) {
       setEntry({ key: routeKey, data: cached.data });
       setIsLoading(false);
+      setError(null);
       return;
     }
 
     const controller = new AbortController();
     setIsLoading(true);
-    const departureTimeIso = new Date(Date.now() + departOffsetHours * 3600 * 1000).toISOString();
+    setError(null);
+
+    const nowMs = Date.now();
+    const baseTimeIso = new Date(nowMs).toISOString();
+    const departureTimeIso = new Date(nowMs + departOffsetHours * 3600 * 1000).toISOString();
 
     fetch('/api/route-weather', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ checkpoints: sampled, departureTimeIso }),
+      body: JSON.stringify({ checkpoints: sampled, departureTimeIso, baseTimeIso }),
       signal: controller.signal,
     })
       .then(async (res) => {
-        if (!res.ok) return null;
+        if (!res.ok) {
+          setError('Live route weather unavailable.');
+          return null;
+        }
         return (await res.json()) as RouteWeatherResponse;
       })
       .then((data) => {
         if (controller.signal.aborted || !data?.checkpoints) return;
-        routeWeatherCache.set(routeKey, {
-          data: data.checkpoints,
-          expiresAt: Date.now() + 5 * 60 * 1000,
-        });
-        setEntry({ key: routeKey, data: data.checkpoints });
+        routeWeatherCache.set(routeKey, { data, expiresAt: Date.now() + 5 * 60 * 1000 });
+        setEntry({ key: routeKey, data });
       })
-      .catch(() => {})
+      .catch(() => {
+        if (!controller.signal.aborted) setError('Could not reach route weather service.');
+      })
       .finally(() => {
         if (!controller.signal.aborted) setIsLoading(false);
       });
@@ -142,9 +151,17 @@ export function useRouteWeatherAlongWay(
   }, [routeKey]); // eslint-disable-line react-hooks/exhaustive-deps
 
   const checkpoints = useMemo<RouteCheckpointWeather[]>(
-    () => (entry && entry.key === routeKey ? entry.data : []),
+    () => (entry && entry.key === routeKey ? entry.data.checkpoints : []),
     [entry, routeKey]
   );
+
+  const departureWindows = useMemo<DepartureWindowSummary[]>(
+    () => (entry && entry.key === routeKey ? entry.data.departureWindows ?? [] : []),
+    [entry, routeKey]
+  );
+
+  const bestWindowOffsetHours =
+    entry && entry.key === routeKey ? entry.data.bestWindowOffsetHours : 0;
 
   const segments = useMemo<RouteWeatherSegment[]>(() => {
     if (!route || checkpoints.length < 2) return [];
@@ -158,7 +175,6 @@ export function useRouteWeatherAlongWay(
       const positions = route.polyline.slice(start, end + 1);
       if (positions.length < 2) continue;
 
-      // Color each road stretch by the worse of its two bounding checkpoints
       const worst = SEVERITY_RANK[b.severity] > SEVERITY_RANK[a.severity] ? b : a;
       list.push({
         id: `seg-${i}-${a.polylineIndex}-${b.polylineIndex}`,
@@ -172,12 +188,30 @@ export function useRouteWeatherAlongWay(
         weatherCode: worst.weatherCode,
         precipitationProbability: worst.precipitationProbability,
         windSpeedKmh: worst.windSpeedKmh,
+        windGustsKmh: worst.windGustsKmh,
         arrivalTimeIso: worst.arrivalTimeIso,
+        roadHint: a.roadHint ?? b.roadHint,
       });
     }
 
     return list;
   }, [route, checkpoints]);
 
-  return { checkpoints, segments, isLoading };
+  return { checkpoints, segments, departureWindows, bestWindowOffsetHours, isLoading, error };
+}
+
+export async function lookupCheckpointTown(coords: Coordinates): Promise<string | null> {
+  const key = `${coords.lat.toFixed(3)},${coords.lng.toFixed(3)}`;
+  if (reverseCache.has(key)) return reverseCache.get(key) ?? null;
+  try {
+    const res = await fetch(
+      `/api/reverse-geocode?lat=${coords.lat.toFixed(4)}&lng=${coords.lng.toFixed(4)}`
+    );
+    if (!res.ok) return null;
+    const data = (await res.json()) as { label: string | null };
+    reverseCache.set(key, data.label ?? null);
+    return data.label ?? null;
+  } catch {
+    return null;
+  }
 }

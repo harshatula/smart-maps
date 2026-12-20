@@ -1,4 +1,4 @@
-import type { Coordinates, RouteCheckpointInput } from '@/types/maps';
+import type { Coordinates, RouteCheckpointInput, TurnStep } from '@/types/maps';
 
 const EARTH_RADIUS_KM = 6371.0088;
 
@@ -6,9 +6,6 @@ function toRadians(deg: number): number {
   return (deg * Math.PI) / 180;
 }
 
-/**
- * Great-circle distance in km (Haversine formula).
- */
 export function haversineKm(a: Coordinates, b: Coordinates): number {
   const dLat = toRadians(b.lat - a.lat);
   const dLng = toRadians(b.lng - a.lng);
@@ -53,17 +50,17 @@ export function buildCurvedSegment(a: Coordinates, b: Coordinates, segments = 16
 }
 
 /**
- * Evenly samples road checkpoints along the actual OSRM polyline so we can
- * overlay Google-Maps-Traffic-style weather segments matched to ETA at each stretch.
+ * Evenly samples road checkpoints along the actual OSRM polyline and optionally
+ * attaches the nearest road/highway name from turn-by-turn steps.
  */
 export function sampleRouteCheckpoints(
   polyline: [number, number][],
   totalDistanceKm: number,
-  totalDurationMinutes: number
+  totalDurationMinutes: number,
+  steps?: TurnStep[]
 ): RouteCheckpointInput[] {
   if (polyline.length < 2) return [];
 
-  // Build cumulative distance array across every vertex of the road polyline
   const cumulative: number[] = [0];
   for (let i = 1; i < polyline.length; i++) {
     const prev = { lat: polyline[i - 1][0], lng: polyline[i - 1][1] };
@@ -72,7 +69,6 @@ export function sampleRouteCheckpoints(
   }
   const polyTotal = cumulative[cumulative.length - 1];
 
-  // Adaptive checkpoint count (start + intermediate + destination)
   const targetCount =
     totalDistanceKm < 8
       ? 3
@@ -83,6 +79,22 @@ export function sampleRouteCheckpoints(
           : totalDistanceKm < 350
             ? 8
             : 10;
+
+  const namedSteps = (steps ?? []).filter((s) => Boolean(s.roadName && s.roadName.trim().length > 1));
+
+  const findNearestRoad = (coord: Coordinates): string | undefined => {
+    if (namedSteps.length === 0) return undefined;
+    let bestName: string | undefined;
+    let bestDist = Infinity;
+    for (const s of namedSteps) {
+      const d = haversineKm(coord, s.location);
+      if (d < bestDist) {
+        bestDist = d;
+        bestName = s.roadName?.trim();
+      }
+    }
+    return bestDist <= Math.max(25, totalDistanceKm * 0.28) ? bestName : undefined;
+  };
 
   const checkpoints: RouteCheckpointInput[] = [];
   let lastPolyIdx = 0;
@@ -104,13 +116,13 @@ export function sampleRouteCheckpoints(
       polyIdx = Math.max(lastPolyIdx + 1, Math.min(idx, polyline.length - 2));
     }
 
-    // Skip duplicates on ultra-short polylines
     if (i > 0 && polyIdx <= lastPolyIdx && i < targetCount - 1) {
       continue;
     }
 
     lastPolyIdx = polyIdx;
     const pt = polyline[polyIdx];
+    const coord = { lat: Number(pt[0].toFixed(4)), lng: Number(pt[1].toFixed(4)) };
     const scaledDistance =
       polyTotal > 0 ? (cumulative[polyIdx] / polyTotal) * totalDistanceKm : totalDistanceKm * fraction;
     const etaOffset =
@@ -120,10 +132,11 @@ export function sampleRouteCheckpoints(
 
     checkpoints.push({
       index: checkpoints.length,
-      coordinates: { lat: Number(pt[0].toFixed(4)), lng: Number(pt[1].toFixed(4)) },
+      coordinates: coord,
       polylineIndex: polyIdx,
       distanceKm: Number(scaledDistance.toFixed(1)),
       etaOffsetMinutes: etaOffset,
+      roadHint: i > 0 && i < targetCount - 1 ? findNearestRoad(coord) : undefined,
     });
   }
 

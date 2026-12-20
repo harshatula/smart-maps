@@ -29,6 +29,8 @@ interface SmartMapProps {
   route: RoadRouteResponse | null;
   checkpoints: RouteCheckpointWeather[];
   segments: RouteWeatherSegment[];
+  townNames: Record<number, string>;
+  hoveredSegmentIdx: number | null;
   selectedCheckpointIdx: number | null;
   focusToken: number;
   onSelectCheckpoint: (idx: number) => void;
@@ -288,6 +290,8 @@ export default function SmartMap({
   route,
   checkpoints,
   segments,
+  townNames,
+  hoveredSegmentIdx,
   selectedCheckpointIdx,
   focusToken,
   onSelectCheckpoint,
@@ -371,7 +375,7 @@ export default function SmartMap({
             url="https://services.arcgisonline.com/ArcGIS/rest/services/Reference/World_Boundaries_and_Places/MapServer/tile/{z}/{y}/{x}"
             maxZoom={19}
             opacity={0.92}
-            updateWhenZooming={false}
+            updateWhenIdle={false}
           />
         )}
 
@@ -446,17 +450,18 @@ export default function SmartMap({
             />
 
             {segments.length > 0 ? (
-              segments.map((seg) => {
+              segments.map((seg, i) => {
                 const meta = SEVERITY_META[seg.severity];
                 const desc = describeWeatherCode(seg.weatherCode);
+                const isHovered = hoveredSegmentIdx === i;
                 return (
                   <Polyline
                     key={seg.id}
                     positions={seg.positions}
                     pathOptions={{
                       color: meta.color,
-                      weight: 5,
-                      opacity: 0.96,
+                      weight: isHovered ? 7.5 : 5,
+                      opacity: hoveredSegmentIdx !== null && !isHovered ? 0.55 : 0.96,
                       dashArray: route.source === 'estimate' ? '8 8' : undefined,
                       lineCap: 'round',
                       lineJoin: 'round',
@@ -464,12 +469,13 @@ export default function SmartMap({
                   >
                     <Tooltip sticky direction="top" opacity={0.96}>
                       <span className="font-sans text-xs font-medium">
+                        {seg.roadHint ? `${seg.roadHint} · ` : ''}
                         {formatDistance(seg.startKm)}–{formatDistance(seg.endKm)}: {meta.label} ·{' '}
                         {seg.temperatureC}°C ({desc.shortLabel})
                       </span>
                     </Tooltip>
                     <Popup closeButton>
-                      <div className="w-[210px] p-3 text-ink">
+                      <div className="w-[218px] p-3 text-ink">
                         <div className="flex items-center gap-1.5 text-xs font-semibold">
                           <span
                             className="h-2.5 w-2.5 rounded-full"
@@ -478,14 +484,17 @@ export default function SmartMap({
                           <span>{meta.label} stretch</span>
                         </div>
                         <p className="mt-1 text-xs tabular-nums text-ink-muted">
-                          {formatDistance(seg.startKm)} to {formatDistance(seg.endKm)} · ETA{' '}
-                          {formatLocalTime(seg.arrivalTimeIso)}
+                          {seg.roadHint ? `${seg.roadHint} · ` : ''}
+                          {formatDistance(seg.startKm)} to {formatDistance(seg.endKm)}
                         </p>
                         <p className="mt-2 text-sm font-semibold tabular-nums text-white">
                           {seg.temperatureC}°C · {desc.label}
                         </p>
                         <p className="mt-1 text-xs tabular-nums text-ink-muted">
-                          Rain {seg.precipitationProbability}% · Wind {seg.windSpeedKmh} km/h
+                          ETA {formatLocalTime(seg.arrivalTimeIso)} · Rain {seg.precipitationProbability}%
+                        </p>
+                        <p className="mt-0.5 text-xs tabular-nums text-ink-muted">
+                          Wind {seg.windSpeedKmh} km/h (gusts {seg.windGustsKmh})
                         </p>
                       </div>
                     </Popup>
@@ -531,7 +540,7 @@ export default function SmartMap({
                 eventHandlers={{ click: () => onSelectCheckpoint(cp.index) }}
               >
                 <Popup closeButton>
-                  <div className="w-[216px] p-3 text-ink">
+                  <div className="w-[224px] p-3 text-ink">
                     <div className="flex items-center justify-between gap-2 pr-5 text-xs">
                       <span className="font-semibold" style={{ color: meta.text }}>
                         {meta.label}
@@ -540,15 +549,26 @@ export default function SmartMap({
                         {formatDistance(cp.distanceKm)}
                       </span>
                     </div>
-                    <p className="mt-1 text-base font-semibold tabular-nums text-white">
+                    {(townNames[cp.index] || cp.roadHint) && (
+                      <p className="mt-1 truncate text-xs font-medium text-ink">
+                        {townNames[cp.index] ?? cp.roadHint}
+                      </p>
+                    )}
+                    <p className="mt-0.5 text-base font-semibold tabular-nums text-white">
                       {cp.temperatureC}°C · {desc.shortLabel}
                     </p>
                     <p className="mt-1 text-xs tabular-nums text-ink-muted">
                       ETA {formatLocalTime(cp.arrivalTimeIso)} · Feels {cp.feelsLikeC}°C
                     </p>
                     <p className="mt-0.5 text-xs tabular-nums text-ink-muted">
-                      Rain {cp.precipitationProbability}% · Wind {cp.windSpeedKmh} km/h
+                      Rain {cp.precipitationProbability}% · Wind {cp.windSpeedKmh} km/h (gusts{' '}
+                      {cp.windGustsKmh})
                     </p>
+                    {cp.uvIndex >= 3 && (
+                      <p className="mt-0.5 text-xs tabular-nums text-ink-subtle">
+                        UV index {Math.round(cp.uvIndex)}
+                      </p>
+                    )}
                   </div>
                 </Popup>
               </Marker>

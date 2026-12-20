@@ -1,6 +1,7 @@
 'use client';
 
 import {
+  Clock,
   CornerDownLeft,
   Loader2,
   MapPin,
@@ -17,6 +18,7 @@ interface SearchBarProps {
   onQueryChange: (val: string) => void;
   isBusy: boolean;
   hasPanelOpen: boolean;
+  recentRoutes: PresetRoute[];
   onSubmitQuery: (query: string) => void;
   onPickPlace: (place: GeocodeResult) => void;
   onPickPreset: (preset: PresetRoute) => void;
@@ -29,6 +31,7 @@ export function SearchBar({
   onQueryChange,
   isBusy,
   hasPanelOpen,
+  recentRoutes,
   onSubmitQuery,
   onPickPlace,
   onPickPreset,
@@ -38,19 +41,26 @@ export function SearchBar({
   const internalRef = useRef<HTMLInputElement | null>(null);
   const inputRef = externalRef ?? internalRef;
   const containerRef = useRef<HTMLDivElement>(null);
+  const suppressOpenRef = useRef(false);
 
   const [isOpen, setIsOpen] = useState(false);
   const [places, setPlaces] = useState<GeocodeResult[]>([]);
   const [searchingPlaces, setSearchingPlaces] = useState(false);
 
-  // Always close dropdown when a search starts executing or completes
+  const closeDropdown = () => {
+    suppressOpenRef.current = true;
+    setIsOpen(false);
+    setPlaces([]);
+    setSearchingPlaces(false);
+    inputRef.current?.blur();
+    setTimeout(() => {
+      suppressOpenRef.current = false;
+    }, 250);
+  };
+
   useEffect(() => {
-    if (isBusy) {
-      setIsOpen(false);
-      setPlaces([]);
-      inputRef.current?.blur();
-    }
-  }, [isBusy, inputRef]);
+    if (isBusy) closeDropdown();
+  }, [isBusy]); // eslint-disable-line react-hooks/exhaustive-deps
 
   useEffect(() => {
     const handleOutside = (e: MouseEvent) => {
@@ -60,8 +70,7 @@ export function SearchBar({
     };
     const handleEsc = (e: KeyboardEvent) => {
       if (e.key === 'Escape' || e.key === 'Esc') {
-        setIsOpen(false);
-        inputRef.current?.blur();
+        closeDropdown();
       }
     };
     document.addEventListener('mousedown', handleOutside);
@@ -70,7 +79,7 @@ export function SearchBar({
       document.removeEventListener('mousedown', handleOutside);
       document.removeEventListener('keydown', handleEsc, true);
     };
-  }, [inputRef]);
+  }, []); // eslint-disable-line react-hooks/exhaustive-deps
 
   useEffect(() => {
     const trimmed = query.trim();
@@ -90,7 +99,9 @@ export function SearchBar({
         });
         if (!res.ok) return;
         const data = (await res.json()) as { results: GeocodeResult[] };
-        if (!controller.signal.aborted) setPlaces(data.results.slice(0, 5));
+        if (!controller.signal.aborted && !suppressOpenRef.current) {
+          setPlaces(data.results.slice(0, 5));
+        }
       } catch {
         // Ignore abort
       } finally {
@@ -107,8 +118,7 @@ export function SearchBar({
   const submitValue = (val: string) => {
     const cleaned = val.trim();
     if (!cleaned || isBusy) return;
-    setIsOpen(false);
-    inputRef.current?.blur();
+    closeDropdown();
     onSubmitQuery(cleaned);
   };
 
@@ -136,17 +146,18 @@ export function SearchBar({
           value={query}
           onChange={(e) => {
             onQueryChange(e.target.value);
-            if (!isOpen) setIsOpen(true);
+            if (!suppressOpenRef.current && !isOpen) setIsOpen(true);
           }}
-          onFocus={() => setIsOpen(true)}
+          onFocus={() => {
+            if (!suppressOpenRef.current) setIsOpen(true);
+          }}
           onKeyDown={(e) => {
             if (e.key === 'Escape' || e.key === 'Esc') {
+              e.preventDefault();
               e.stopPropagation();
-              setIsOpen(false);
-              inputRef.current?.blur();
+              closeDropdown();
             } else if (e.key === 'Enter') {
-              setIsOpen(false);
-              setPlaces([]);
+              closeDropdown();
             }
           }}
           placeholder="Search city or A to B…"
@@ -162,9 +173,10 @@ export function SearchBar({
               if (query) {
                 onQueryChange('');
                 setPlaces([]);
+                suppressOpenRef.current = false;
                 inputRef.current?.focus();
               } else {
-                setIsOpen(false);
+                closeDropdown();
                 onClear();
               }
             }}
@@ -214,9 +226,8 @@ export function SearchBar({
                   type="button"
                   onMouseDown={(e) => e.preventDefault()}
                   onClick={() => {
-                    setIsOpen(false);
+                    closeDropdown();
                     onQueryChange(place.name);
-                    inputRef.current?.blur();
                     onPickPlace(place);
                   }}
                   className="flex w-full items-start gap-3 px-3.5 py-2 text-left transition hover:bg-surface-hover"
@@ -231,6 +242,28 @@ export function SearchBar({
             </div>
           )}
 
+          {recentRoutes.length > 0 && query.trim().length === 0 && (
+            <div className="mb-1.5 border-b border-line pb-1.5">
+              <div className="px-3.5 pb-1 text-[11px] font-medium text-ink-subtle">Recent</div>
+              {recentRoutes.map((item) => (
+                <button
+                  key={item.id}
+                  type="button"
+                  onMouseDown={(e) => e.preventDefault()}
+                  onClick={() => {
+                    closeDropdown();
+                    onQueryChange(item.label);
+                    onPickPreset(item);
+                  }}
+                  className="flex w-full items-center gap-3 px-3.5 py-1.5 text-left text-[13px] text-ink transition hover:bg-surface-hover"
+                >
+                  <Clock className="h-3.5 w-3.5 shrink-0 text-ink-subtle" />
+                  <span className="truncate">{item.label}</span>
+                </button>
+              ))}
+            </div>
+          )}
+
           <div className="px-3.5 pb-1 text-[11px] font-medium text-ink-subtle">
             Routes with live weather
           </div>
@@ -240,9 +273,8 @@ export function SearchBar({
               type="button"
               onMouseDown={(e) => e.preventDefault()}
               onClick={() => {
-                setIsOpen(false);
+                closeDropdown();
                 onQueryChange(preset.label);
-                inputRef.current?.blur();
                 onPickPreset(preset);
               }}
               className="flex w-full items-center gap-3 px-3.5 py-2 text-left text-[13px] text-ink transition hover:bg-surface-hover"
